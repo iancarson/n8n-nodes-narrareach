@@ -5,14 +5,12 @@ import type {
 	INodeTypeDescription,
 	IPollFunctions,
 } from 'n8n-workflow';
-import { NodeConnectionTypes } from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import { NARRAREACH_CLIENT_HEADER } from '../Narrareach/loadOptions';
 import { conversationPlatformOptions } from '../Narrareach/Narrareach.node';
 import { buildNarrareachRequest } from '../Narrareach/transport';
 
-/** Pages of 50 read per poll; the Inbox holds only conversations from the past 7 days. */
-const MAX_PAGES = 4;
 /** Seen conversations are kept a little longer than the Inbox window, then forgotten. */
 const SEEN_RETENTION_MS = 8 * 24 * 60 * 60_000;
 
@@ -26,12 +24,13 @@ function isConversation(value: unknown): value is Conversation {
 		&& !Number.isNaN(Date.parse(item.lastMessageAt));
 }
 
-async function readInbox(context: IPollFunctions, platform: string, kind: string, pages: number): Promise<Conversation[]> {
+async function readInbox(context: IPollFunctions, platform: string, kind: string, firstPageOnly: boolean): Promise<Conversation[]> {
 	const credentials = await context.getCredentials('narrareachApi');
 	const baseUrl = String(credentials.baseUrl).replace(/\/$/, '');
 	const conversations: Conversation[] = [];
 	let cursor: string | undefined;
-	for (let page = 0; page < pages; page++) {
+	const visitedCursors = new Set<string>();
+	do {
 		const request = buildNarrareachRequest({
 			operation: 'listConversations',
 			query: { state: 'inbox', platform, kind, limit: 50, cursor },
@@ -44,8 +43,10 @@ async function readInbox(context: IPollFunctions, platform: string, kind: string
 		}) as { conversations?: unknown[]; page?: { hasMore?: boolean; nextCursor?: string | null } };
 		conversations.push(...(response.conversations ?? []).filter(isConversation));
 		cursor = response.page?.hasMore && response.page.nextCursor ? response.page.nextCursor : undefined;
-		if (!cursor) break;
-	}
+		if (firstPageOnly || !cursor) break;
+		if (visitedCursors.has(cursor)) throw new NodeOperationError(context.getNode(), 'Narrareach returned a repeated Inbox cursor.');
+		visitedCursors.add(cursor);
+	} while (cursor);
 	return conversations;
 }
 
@@ -114,11 +115,11 @@ export class NarrareachTrigger implements INodeType {
 		const state = this.getWorkflowStaticData('node') as TriggerState;
 
 		if (this.getMode() === 'manual') {
-			const [latest] = await readInbox(this, platform, kind, 1);
+			const [latest] = await readInbox(this, platform, kind, true);
 			return latest ? [this.helpers.returnJsonArray([latest])] : null;
 		}
 
-		const conversations = await readInbox(this, platform, kind, MAX_PAGES);
+		const conversations = await readInbox(this, platform, kind, false);
 		const firstRun = state.seen === undefined;
 		const seen = { ...(state.seen ?? {}) };
 		const fresh: Conversation[] = [];

@@ -67,6 +67,19 @@ async function run() {
 	poll = pollContext([[c, a2, b, d]], 'trigger', staticData);
 	assertEqual((await trigger.poll.call(poll.context as never))?.[0].map((item) => item.json.id), ['d'], 'a late-synced conversation still fires');
 
+	// The last of five pages must be part of the initial baseline and every later poll.
+	const busyInbox = Array.from({ length: 5 }, (_, page) => Array.from({ length: 50 }, (_, i) => ({
+		id: String(50 * page + i), lastMessageAt: recent(page + 1),
+	})));
+	const busyState = {};
+	poll = pollContext(busyInbox, 'trigger', busyState);
+	assertEqual(await trigger.poll.call(poll.context as never), null, 'the full initial Inbox is a baseline');
+	assertEqual(poll.requests.length, 5, 'the trigger reads beyond 200 conversations');
+	busyInbox[4].push({ id: 'late', lastMessageAt: recent(15) });
+	poll = pollContext(busyInbox, 'trigger', busyState);
+	assertEqual((await trigger.poll.call(poll.context as never))?.[0].map(item => item.json.id), ['late'],
+		'a late arrival on page five fires without replaying the baseline');
+
 	// Conversations seen long ago are forgotten.
 	(staticData.seen as Record<string, string>).old = new Date(Date.now() - 9 * 24 * 60 * 60_000).toISOString();
 	await trigger.poll.call(pollContext([[]], 'trigger', staticData).context as never);
@@ -74,7 +87,7 @@ async function run() {
 
 	// Manual test runs show the newest conversation and leave the state alone.
 	const before = JSON.stringify(staticData);
-	poll = pollContext([[c, a2]], 'manual', staticData, 'tiktok');
+	poll = pollContext([[c, a2], [b]], 'manual', staticData, 'tiktok');
 	assertEqual((await trigger.poll.call(poll.context as never))?.[0].map((item) => item.json.id), ['c'], 'a manual run returns the newest conversation');
 	assertEqual(poll.requests, ['https://www.narrareach.com/api/v1/conversations?state=inbox&platform=tiktok&kind=direct&limit=50'], 'the platform filter is sent');
 	assertEqual(JSON.stringify(staticData), before, 'a manual run does not move the trigger state');
