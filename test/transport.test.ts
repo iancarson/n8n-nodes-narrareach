@@ -3,6 +3,7 @@ import {
 	buildNarrareachRequest,
 	buildPlatformSchedules,
 	buildPlatformVersions,
+	buildThreadPosts,
 	commaSeparatedValues,
 	parseOptionalJson,
 	resolveRelativeArticleMediaUrls,
@@ -120,6 +121,13 @@ assertJsonEqual(
 	{ THREADS: 'Short' },
 	'platform versions must be keyed by selected platform',
 );
+assertJsonEqual(
+	buildThreadPosts({ post: [{ text: ' Second ' }, { text: '   ' }, { text: 'Third' }] }),
+	['Second', 'Third'],
+	'thread posts must keep order, trim text and drop blank rows',
+);
+assert(buildThreadPosts(undefined) === undefined, 'missing thread posts must stay absent');
+assert(buildThreadPosts({ post: [{ text: ' ' }] }) === undefined, 'only blank thread posts must stay absent');
 
 let rejectedMutation = false;
 try {
@@ -186,3 +194,59 @@ assertJsonEqual(
 	{ show: { operation: ['scheduleArticle'], articlePlatforms: ['SUBSTACK'] } },
 	'The Substack publication selector must be shown only for Substack article schedules',
 );
+
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'generateArticleBriefs', body: { source: 'own', topic: 'flavor' } }),
+	{ method: 'POST', path: '/api/v1/article-briefs', body: { source: 'own', topic: 'flavor' } },
+	'generating briefs must POST to the article briefs route',
+);
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'listArticleBriefs' }),
+	{ method: 'GET', path: '/api/v1/article-briefs' },
+	'listing briefs must GET the article briefs route',
+);
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'getArticleBrief', id: 'brief/1' }),
+	{ method: 'GET', path: '/api/v1/article-briefs/brief%2F1' },
+	'a brief id must be encoded into its path',
+);
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'queueArticleDraft', id: 'brief_1' }),
+	{ method: 'POST', path: '/api/v1/article-briefs/brief_1/draft', body: {} },
+	'queueing a draft must POST to the brief draft route',
+);
+let missingBrief = false;
+try { buildNarrareachRequest({ operation: 'queueArticleDraft' }); } catch { missingBrief = true; }
+assert(missingBrief, 'queueing a draft without a brief id must fail before any request');
+
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'listConversations', query: { state: 'inbox', platform: 'all', cursor: undefined } }),
+	{ method: 'GET', path: '/api/v1/conversations?state=inbox&platform=all' },
+	'list conversations must use the public conversations route',
+);
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'getConversation', id: 'dmc/1', query: { limit: 10 } }),
+	{ method: 'GET', path: '/api/v1/conversations/dmc%2F1?limit=10' },
+	'get conversation must encode the conversation ID',
+);
+let missingConversation = false;
+try { buildNarrareachRequest({ operation: 'getConversation' }); } catch { missingConversation = true; }
+assert(missingConversation, 'get conversation requires an ID');
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'draftConversationReply', id: 'dmc/1', body: {} }),
+	{ method: 'POST', path: '/api/v1/conversations/dmc%2F1/reply-drafts', body: {} },
+	'draft conversation reply posts to the conversation\'s reply drafts',
+);
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'updateConversationReply', id: 'd/1', body: { text: 'Hi', expectedUpdatedAt: 'T' } }),
+	{ method: 'PATCH', path: '/api/v1/conversation-reply-drafts/d%2F1', body: { text: 'Hi', expectedUpdatedAt: 'T' } },
+	'update conversation reply patches the draft',
+);
+assertJsonEqual(
+	buildNarrareachRequest({ operation: 'sendConversationReply', id: 'd1', body: { expectedUpdatedAt: 'T' } }),
+	{ method: 'POST', path: '/api/v1/conversation-reply-drafts/d1/send', body: { expectedUpdatedAt: 'T' } },
+	'send conversation reply posts to the draft\'s send route',
+);
+let missingDraft = false;
+try { buildNarrareachRequest({ operation: 'sendConversationReply' }); } catch { missingDraft = true; }
+assert(missingDraft, 'sending a reply requires a draft ID');

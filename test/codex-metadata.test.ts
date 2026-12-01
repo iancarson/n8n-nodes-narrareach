@@ -1,8 +1,13 @@
 import metadata from '../nodes/Narrareach/Narrareach.node.json';
+import packageMetadata from '../package.json';
+import { NARRAREACH_CLIENT_HEADER } from '../nodes/Narrareach/loadOptions';
 
 function assert(condition: unknown, message: string): asserts condition {
 	if (!condition) throw new Error(message);
 }
+
+assert(NARRAREACH_CLIENT_HEADER === `${packageMetadata.name}/${packageMetadata.version}`,
+	'client telemetry must identify the actual package version');
 
 assert(
 	metadata.node === 'n8n-nodes-narrareach.narrareach',

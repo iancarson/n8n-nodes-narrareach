@@ -5,6 +5,7 @@ import type {
 	ICredentialType,
 	INodeProperties,
 } from 'n8n-workflow';
+import { NARRAREACH_CLIENT_HEADER } from '../nodes/Narrareach/loadOptions';
 
 export class NarrareachApi implements ICredentialType {
 	name = 'narrareachApi';
@@ -22,7 +23,7 @@ export class NarrareachApi implements ICredentialType {
 			type: 'string',
 			typeOptions: { password: true },
 			default: '',
-			description: 'Automation token created in Narrareach settings',
+			description: 'Automation token created in Narrareach settings. Get Transcript needs one with the research:write permission.',
 		},
 		{
 			displayName: 'Base URL',
@@ -48,6 +49,7 @@ export class NarrareachApi implements ICredentialType {
 				'={{$credentials.baseUrl.endsWith("/") ? $credentials.baseUrl.slice(0, -1) : $credentials.baseUrl}}',
 			url: '/api/v1/auth/check',
 			method: 'GET',
+			headers: { 'x-narrareach-client': NARRAREACH_CLIENT_HEADER },
 		},
 	};
 }
