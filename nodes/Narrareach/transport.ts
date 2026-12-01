@@ -9,7 +9,20 @@ export type NarrareachOperation =
 	| 'listReaderActivities'
 	| 'updateReaderActivity'
 	| 'replyToReaderActivity'
-	| 'getStatsOutcomes';
+	| 'getStatsOutcomes'
+	| 'getTranscript'
+	| 'getTranscriptStatus'
+	| 'generateArticleBriefs'
+	| 'listArticleBriefs'
+	| 'getArticleBrief'
+	| 'queueArticleDraft'
+	| 'listTopicSuggestions'
+	| 'listSavedPosts'
+	| 'listConversations'
+	| 'getConversation'
+	| 'draftConversationReply'
+	| 'updateConversationReply'
+	| 'sendConversationReply';
 
 export type NarrareachRequest = {
 	method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -72,8 +85,50 @@ export function buildNarrareachRequest(input: NarrareachRequestInput): Narrareac
 			body: input.body,
 		};
 	}
+	if (input.operation === 'listConversations') {
+		return { method: 'GET', path: withQuery('/api/v1/conversations', input.query) };
+	}
+	if (input.operation === 'getConversation') {
+		if (!input.id) throw new Error('Conversation ID is required.');
+		return { method: 'GET', path: withQuery(`/api/v1/conversations/${encodeURIComponent(input.id)}`, input.query) };
+	}
+	if (input.operation === 'draftConversationReply') {
+		if (!input.id) throw new Error('Conversation ID is required.');
+		return { method: 'POST', path: `/api/v1/conversations/${encodeURIComponent(input.id)}/reply-drafts`, body: input.body ?? {} };
+	}
+	if (input.operation === 'updateConversationReply' || input.operation === 'sendConversationReply') {
+		if (!input.id) throw new Error('Reply draft ID is required.');
+		const path = `/api/v1/conversation-reply-drafts/${encodeURIComponent(input.id)}`;
+		return input.operation === 'updateConversationReply'
+			? { method: 'PATCH', path, body: input.body }
+			: { method: 'POST', path: `${path}/send`, body: input.body };
+	}
 	if (input.operation === 'getStatsOutcomes') {
 		return { method: 'GET', path: withQuery('/api/v1/stats/outcomes', input.query) };
+	}
+	if (input.operation === 'listTopicSuggestions') {
+		return { method: 'GET', path: withQuery('/api/v1/topics', input.query) };
+	}
+	if (input.operation === 'listSavedPosts') {
+		return { method: 'GET', path: withQuery('/api/v1/saved-posts', input.query) };
+	}
+	if (input.operation === 'getTranscript') {
+		return { method: 'POST', path: '/api/v1/transcripts', body: input.body };
+	}
+	if (input.operation === 'generateArticleBriefs') {
+		return { method: 'POST', path: '/api/v1/article-briefs', body: input.body };
+	}
+	if (input.operation === 'listArticleBriefs') {
+		return { method: 'GET', path: '/api/v1/article-briefs' };
+	}
+	if (input.operation === 'getArticleBrief' || input.operation === 'queueArticleDraft') {
+		if (!input.id) throw new Error('Brief ID is required.');
+		const path = `/api/v1/article-briefs/${encodeURIComponent(input.id)}`;
+		return input.operation === 'getArticleBrief' ? { method: 'GET', path } : { method: 'POST', path: `${path}/draft`, body: {} };
+	}
+	if (input.operation === 'getTranscriptStatus') {
+		if (!input.id) throw new Error('Transcript ID is required.');
+		return { method: 'GET', path: withQuery(`/api/v1/transcripts/${encodeURIComponent(input.id)}`, input.query) };
 	}
 
 	if (!input.resource || !input.id) {
@@ -174,6 +229,17 @@ export function buildInstagramDestinations(
  * Builds `platformVersions` for POST /api/v1/notes, keyed by platform. Rows for a
  * platform that is not selected are dropped so a stale row cannot fail the request.
  */
+/**
+ * Posts 2 to n of a thread from the Thread Posts rows, in order. Empty rows
+ * are dropped; the API refuses a post over a selected platform's limit.
+ */
+export function buildThreadPosts(value: unknown): string[] | undefined {
+	const posts = fixedCollectionRows(value, 'post')
+		.map((row) => trimmedString(row.text))
+		.filter((text): text is string => Boolean(text));
+	return posts.length > 0 ? posts : undefined;
+}
+
 export function buildPlatformVersions(
 	value: unknown,
 	selectedPlatforms: readonly string[],

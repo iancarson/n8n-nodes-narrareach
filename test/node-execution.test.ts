@@ -1,7 +1,8 @@
 import type { IHttpRequestOptions } from 'n8n-workflow';
 
 import { Narrareach, substackAudienceToPaidContent } from '../nodes/Narrareach/Narrareach.node';
-import { getInstagramDestinations, getLinkedInPages, getMediumPublications } from '../nodes/Narrareach/loadOptions';
+import { NarrareachApi } from '../credentials/NarrareachApi.credentials';
+import { NARRAREACH_CLIENT_HEADER, getInstagramDestinations, getLinkedInPages, getMediumPublications } from '../nodes/Narrareach/loadOptions';
 
 function assert(condition: unknown, message: string): asserts condition {
 	if (!condition) throw new Error(message);
@@ -10,6 +11,9 @@ function assert(condition: unknown, message: string): asserts condition {
 function assertEqual(actual: unknown, expected: unknown, message: string) {
 	assert(JSON.stringify(actual) === JSON.stringify(expected), message);
 }
+
+assertEqual(new NarrareachApi().test.request.headers, { 'x-narrareach-client': NARRAREACH_CLIENT_HEADER },
+	'credential checks must identify the n8n integration just like executions and lookups');
 
 function executionContext(
 	parameters: Record<string, unknown>,
@@ -66,7 +70,7 @@ async function testScheduleNoteExecution() {
 		method: 'POST',
 		url: 'https://www.narrareach.com/api/v1/notes',
 		json: true,
-		headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.4.0' },
+		headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.15.0' },
 		body: {
 			content: 'A concise update',
 			contentJson: { type: 'doc' },
@@ -158,7 +162,7 @@ async function testScheduleArticleExecution() {
 		method: 'POST',
 		url: 'https://www.narrareach.com/api/v1/articles',
 		json: true,
-		headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.4.0' },
+		headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.15.0' },
 		body: {
 			title: 'A Hugo article',
 			subtitle: 'Imported through RSS',
@@ -178,6 +182,77 @@ async function testScheduleArticleExecution() {
 		json: { success: true, schedules: [{ id: 'article-1' }] },
 		pairedItem: 0,
 	}]], 'Schedule Article must return the provider response with item pairing');
+}
+
+async function testSubscriberOnlyArticleExecution() {
+	const base = {
+		operation: 'scheduleArticle',
+		articleSource: 'new',
+		title: 'Subscriber article',
+		contentHtml: '<p>Preview</p>{{ACCESS}}<p>Subscribers only</p>',
+		articlePlatforms: ['SUBSTACK'],
+		scheduledFor: '2030-12-31T14:00:00.000Z',
+		substackAudience: 'subscribers',
+		sendToNewsletter: false,
+		idempotencyKey: 'subscriber-test',
+	};
+	for (const paywallMarker of ['', '{{ACCESS}}']) {
+		let body: Record<string, unknown> = {};
+		await new Narrareach().execute.call(executionContext({ ...base, paywallMarker }, (options) => {
+			body = options.body as Record<string, unknown>;
+			return { success: true };
+		}) as never);
+		assert(body.freewall === true, 'A new subscribers-only article must request a native freewall');
+		assert(body.isPaidContent !== true, 'A subscriber freewall must not accidentally become paid');
+		assert(body.sendToNewsletter === false, 'Subscriber-only web publication must not turn on email');
+		assert(body.paywallMarker === (paywallMarker || undefined), 'An optional preview marker must survive the subscribers-only mapping');
+	}
+
+	for (const parameters of [
+		{ ...base, articleSource: 'draft', draftId: 'saved-draft', paywallMarker: '{{STALE}}' },
+		{ ...base, articlePlatforms: ['MEDIUM'], paywallMarker: '{{STALE}}' },
+	]) {
+		let body: Record<string, unknown> = {};
+		await new Narrareach().execute.call(executionContext(parameters, (options) => {
+			body = options.body as Record<string, unknown>;
+			return { success: true };
+		}) as never);
+		assert(!('freewall' in body) && !('paywallMarker' in body), 'Hidden freewall controls must not modify saved drafts or non-Substack requests');
+		assert(!('isPaidContent' in body), 'A stale subscribers choice must not reset existing paid access');
+		if (parameters.articleSource === 'draft') {
+			assert(body.draftId === 'saved-draft' && !('contentHtml' in body), 'Saved drafts must retain their stored content');
+		}
+	}
+	for (const [draftSubtitle, expected] of [['  New subtitle ', 'New subtitle'], ['', undefined]] as const) {
+		let body: Record<string, unknown> = {};
+		await new Narrareach().execute.call(executionContext(
+			{ ...base, articleSource: 'draft', draftId: 'saved-draft', subtitle: 'Stale hidden value', draftSubtitle },
+			(options) => {
+				body = options.body as Record<string, unknown>;
+				return { success: true };
+			},
+		) as never);
+		assert(body.subtitle === expected, 'A saved draft takes only its own subtitle field, and blank leaves it unchanged');
+	}
+	const audienceProperty = new Narrareach().description.properties.find((property) => property.name === 'substackAudience');
+	assert(audienceProperty?.options?.some((option) => 'value' in option && option.value === 'subscribers'),
+		'Substack Access must expose a subscribers-only choice');
+
+}
+
+async function testPaidArticleWithoutEmail() {
+	let body: Record<string, unknown> = {};
+	await new Narrareach().execute.call(executionContext({
+		operation: 'scheduleArticle', title: 'Paid article', contentHtml: '<p>Paid content</p>',
+		articlePlatforms: ['SUBSTACK'], substackAudience: 'paid', sendToNewsletter: false,
+		scheduledFor: '2030-12-31T14:00:00.000Z', idempotencyKey: 'paid-web-only',
+	}, (options) => {
+		body = options.body as Record<string, unknown>;
+		return { success: true };
+	}) as never);
+	assert(body.isPaidContent === true && body.sendToNewsletter === false,
+		'Paid audience and newsletter delivery must remain independent');
+	assert(!('freewall' in body), 'Paid content must not insert a subscriber freewall');
 }
 
 async function testScheduleArticleOmitsStalePaywallMarkerWithoutSubstack() {
@@ -248,6 +323,31 @@ function testSubstackAudienceMapping() {
 	assertEqual(substackAudienceToPaidContent('default'), undefined, 'legacy workflows must omit the field');
 	assertEqual(substackAudienceToPaidContent('free'), false, 'free articles must disable the paywall');
 	assertEqual(substackAudienceToPaidContent('paid'), true, 'paid articles must enable the paywall');
+}
+
+async function testAcceptedArticleVerification() {
+	const response = { success: true, draftId: 'saved-article', scheduled: [
+		{ id: 'medium-job', platforms: ['MEDIUM'], status: 'PENDING', substackDelivery: null },
+		{ id: 'substack-job', platforms: ['SUBSTACK'], status: 'PENDING', substackDelivery: {
+			state: 'waiting', requiresVerification: true, verification: { connectionId: 'exact-publication', scheduledPostId: 'substack-job' },
+		} },
+	] };
+	let calls = 0;
+	const output = await new Narrareach().execute.call(executionContext({
+		operation: 'scheduleArticle', articleSource: 'draft', draftId: 'saved-article', articlePlatforms: ['SUBSTACK', 'MEDIUM'],
+		scheduledFor: '2027-01-01T15:00:00Z',
+	}, options => { calls++; assert(options.method === 'POST', 'use normal schedule admission'); return response; }) as never);
+	const result = output[0][0].json;
+	assert(result.status === 'verification_required', 'accepted waiting jobs enter the code branch');
+	assertEqual(result.scheduled, response.scheduled, 'all other destination results must survive');
+	assert(result.deliveryConfirmed === false, 'accepted is not published');
+	assertEqual(result.verification, { connectionId: 'exact-publication', draftId: 'saved-article', scheduleId: 'substack-job', scheduledPostId: 'substack-job', action: 'status' }, 'bind verification to the same article and publication');
+	assert(calls === 1, 'do not automatically retry or request a code');
+	for (const action of ['status', 'start', 'complete', 'cancel']) {
+		await new Narrareach().execute.call(executionContext({ operation: 'verifySubstack', verificationAction: action,
+			verificationConnectionId: 'exact-publication', verificationScheduledPostId: 'substack-job', verificationId: 'request-1', verificationCode: '123456',
+		}, options => { assert((options.body as Record<string, unknown>).scheduledPostId === 'substack-job', 'every action preserves the selected job'); return { deliveryConfirmed: false }; }) as never);
+	}
 }
 
 async function testSubstackDeliveryStatusExecution() {
@@ -363,8 +463,8 @@ async function testArticleStatusAndCancelExecution() {
 	}, request) as never);
 
 	assertEqual(requests, [
-		{ method: 'GET', url: 'https://www.narrareach.com/api/v1/article-schedules/article%2F1', json: true, headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.4.0' } },
-		{ method: 'DELETE', url: 'https://www.narrareach.com/api/v1/article-schedules/article%2F1', json: true, headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.4.0' } },
+		{ method: 'GET', url: 'https://www.narrareach.com/api/v1/article-schedules/article%2F1', json: true, headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.15.0' } },
+		{ method: 'DELETE', url: 'https://www.narrareach.com/api/v1/article-schedules/article%2F1', json: true, headers: { 'x-narrareach-client': 'n8n-nodes-narrareach/0.15.0' } },
 	], 'Article status and cancellation must use the stable public schedule routes');
 }
 
@@ -436,6 +536,7 @@ async function testPostNoteNow() {
 			idempotencyKey: 'source-1',
 			noteOptions: {
 				firstReply: ' Read more at example.com ',
+				threadPosts: { post: [{ text: ' Post two ' }, { text: 'Post three' }] },
 				platformVersions: {
 					version: [
 						{ platform: 'BLUESKY', content: 'Short Bluesky text' },
@@ -456,6 +557,7 @@ async function testPostNoteNow() {
 		mode: 'now',
 		timezone: 'UTC',
 		firstReply: 'Read more at example.com',
+		threadPosts: ['Post two', 'Post three'],
 		platformVersions: { BLUESKY: 'Short Bluesky text' },
 		idempotencyKey: 'source-1',
 	}, 'Post Now must send mode now without scheduledFor, and only versions for selected platforms');
@@ -524,6 +626,7 @@ async function testArticlePlatformSchedulesAndOptions() {
 				addSearchMetadata: true,
 				mediumPublicationId: 'pub_1',
 				mediumNotifyFollowers: true,
+				originalArticle: ' https://example.com/story ',
 				linkedinPublicationType: 'newsletter',
 				linkedinAuthorUrn: 'urn:li:fsd_profile:abc',
 				linkedinNewsletterUrn: 'urn:li:fsd_contentSeries:xyz',
@@ -549,6 +652,7 @@ async function testArticlePlatformSchedulesAndOptions() {
 		addSearchMetadata: true,
 		mediumPublicationId: 'pub_1',
 		mediumNotifyFollowers: true,
+		originalArticle: 'https://example.com/story',
 		linkedinPublicationType: 'newsletter',
 		linkedinAuthorUrn: 'urn:li:fsd_profile:abc',
 		linkedinNewsletterUrn: 'urn:li:fsd_contentSeries:xyz',
@@ -725,12 +829,12 @@ async function testLoadOptionsLookups() {
 		'GET https://www.narrareach.com/api/v1/instagram/destinations',
 	], 'Lookups must call the public GET routes');
 	assert(
-		requests.every((options) => (options.headers as Record<string, string>)['x-narrareach-client'] === 'n8n-nodes-narrareach/0.4.0'),
+		requests.every((options) => (options.headers as Record<string, string>)['x-narrareach-client'] === 'n8n-nodes-narrareach/0.15.0'),
 		'Lookups must identify the n8n client',
 	);
 }
 
-const clientHeaders = { 'x-narrareach-client': 'n8n-nodes-narrareach/0.4.0' };
+const clientHeaders = { 'x-narrareach-client': 'n8n-nodes-narrareach/0.15.0' };
 
 async function testListReaderActivities() {
 	const requests: IHttpRequestOptions[] = [];
@@ -749,6 +853,11 @@ async function testListReaderActivities() {
 		operation: 'listReaderActivities',
 		activityConnectionId: '',
 	}, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'listReaderActivities',
+		activityConnectionId: '',
+		readerActivityOptions: { platform: 'all' },
+	}, request) as never);
 
 	assertEqual(requests, [
 		{
@@ -763,7 +872,64 @@ async function testListReaderActivities() {
 			json: true,
 			headers: clientHeaders,
 		},
+		{
+			method: 'GET',
+			url: 'https://www.narrareach.com/api/v1/reader-activities?state=inbox&platform=all',
+			json: true,
+			headers: clientHeaders,
+		},
 	], 'List Reader Activities must send only the query parameters that are set');
+}
+
+async function testConversations() {
+	const requests: IHttpRequestOptions[] = [];
+	const request = (options: IHttpRequestOptions) => {
+		requests.push(options);
+		return { success: true, conversations: [], page: { nextCursor: null, hasMore: false } };
+	};
+	await new Narrareach().execute.call(executionContext({ operation: 'listConversations' }, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'listConversations',
+		conversationState: 'history',
+		conversationPlatform: 'substack',
+		conversationKind: 'group',
+		conversationOptions: { cursor: 'c/2', limit: 100 },
+	}, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'getConversation',
+		conversationId: ' dmc/1 ',
+		conversationOptions: { limit: 10 },
+	}, request) as never);
+	assertEqual(requests.map((options) => options.url), [
+		'https://www.narrareach.com/api/v1/conversations?state=inbox&platform=all&kind=all',
+		'https://www.narrareach.com/api/v1/conversations?cursor=c%2F2&limit=50&state=history&platform=substack&kind=group',
+		'https://www.narrareach.com/api/v1/conversations/dmc%2F1?limit=10',
+	], 'conversation reads send the set query values, cap List at 50, and encode the id');
+	assert(requests.every((options) => options.method === 'GET' && !options.body), 'conversation reads are GETs with no body');
+}
+
+async function testConversationReplies() {
+	const requests: IHttpRequestOptions[] = [];
+	const request = (options: IHttpRequestOptions) => {
+		requests.push(options);
+		return { success: true, draft: { id: 'd1', updatedAt: '2026-11-11T12:00:00.000Z', status: 'PENDING_REVIEW' } };
+	};
+	await new Narrareach().execute.call(executionContext({ operation: 'draftConversationReply', conversationId: ' dmc/1 ', conversationReplyText: '  ' }, request) as never);
+	await new Narrareach().execute.call(executionContext({ operation: 'draftConversationReply', conversationId: 'dmc1', conversationReplyText: 'Thanks!' }, request) as never);
+	await new Narrareach().execute.call(executionContext({ operation: 'updateConversationReply', conversationReplyDraftId: 'd1', conversationReplyNewText: 'Thanks so much!', conversationReplyUpdatedAt: '2026-11-11T12:00:00.000Z' }, request) as never);
+	await new Narrareach().execute.call(executionContext({ operation: 'sendConversationReply', conversationReplyDraftId: 'd1', conversationReplyUpdatedAt: '2026-11-11T12:00:00.000Z' }, request) as never);
+	assertEqual(requests.map((options) => `${options.method} ${options.url}`), [
+		'POST https://www.narrareach.com/api/v1/conversations/dmc%2F1/reply-drafts',
+		'POST https://www.narrareach.com/api/v1/conversations/dmc1/reply-drafts',
+		'PATCH https://www.narrareach.com/api/v1/conversation-reply-drafts/d1',
+		'POST https://www.narrareach.com/api/v1/conversation-reply-drafts/d1/send',
+	], 'reply operations use the public reply-draft routes');
+	assertEqual(requests.map((options) => JSON.stringify(options.body)), [
+		'{}',
+		'{"text":"Thanks!"}',
+		'{"text":"Thanks so much!","expectedUpdatedAt":"2026-11-11T12:00:00.000Z"}',
+		'{"expectedUpdatedAt":"2026-11-11T12:00:00.000Z"}',
+	], 'an empty reply text asks for a suggestion; send carries only the revision');
 }
 
 async function testUpdateReaderActivity() {
@@ -867,6 +1033,102 @@ async function testGetStatsOutcomes() {
 	], 'Stats Outcomes must send from and to only for a custom period and omit empty filters');
 }
 
+async function testTranscripts() {
+	const requests: IHttpRequestOptions[] = [];
+	const request = (options: IHttpRequestOptions) => {
+		requests.push(options);
+		return { status: 'processing', transcriptId: 'tr_1', pollAfterSeconds: 20 };
+	};
+	const output = await new Narrareach().execute.call(executionContext({
+		operation: 'getTranscript',
+		transcriptUrl: ' https://feeds.example.com/show.xml ',
+		transcriptOptions: { episode: 'Episode 12', maxChars: 1000 },
+	}, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'getTranscript',
+		transcriptUrl: 'https://store.supabase.co/storage/v1/object/public/editor-assets/notes-video/u/a.mp3',
+		transcriptOptions: { isUpload: true },
+	}, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'getTranscriptStatus',
+		transcriptId: 'tr/1',
+		transcriptStatusOptions: {},
+	}, request) as never);
+
+	assertEqual(requests, [
+		{
+			method: 'POST',
+			url: 'https://www.narrareach.com/api/v1/transcripts',
+			json: true,
+			headers: clientHeaders,
+			body: { url: 'https://feeds.example.com/show.xml', episode: 'Episode 12', maxChars: 1000 },
+		},
+		{
+			method: 'POST',
+			url: 'https://www.narrareach.com/api/v1/transcripts',
+			json: true,
+			headers: clientHeaders,
+			body: { uploadUrl: 'https://store.supabase.co/storage/v1/object/public/editor-assets/notes-video/u/a.mp3' },
+		},
+		{
+			method: 'GET',
+			url: 'https://www.narrareach.com/api/v1/transcripts/tr%2F1',
+			json: true,
+			headers: clientHeaders,
+		},
+	], 'Get Transcript must send url or uploadUrl with only the fields set; status must encode the id');
+	assert(output[0][0].json.transcriptId === 'tr_1', 'a processing transcript must pass its id to the next node');
+}
+
+async function testListTopicSuggestions() {
+	const requests: IHttpRequestOptions[] = [];
+	const request = (options: IHttpRequestOptions) => {
+		requests.push(options);
+		return { pillars: [], recommendations: [], emptyReason: 'refreshing' };
+	};
+	const output = await new Narrareach().execute.call(executionContext({
+		operation: 'listTopicSuggestions',
+		topicOptions: { pillarId: ' tag:ai ', suggestionCount: 5 },
+	}, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'listTopicSuggestions',
+		topicOptions: {},
+	}, request) as never);
+	assertEqual(requests, [
+		{ method: 'GET', url: 'https://www.narrareach.com/api/v1/topics?pillar=tag%3Aai&limit=5', json: true, headers: clientHeaders },
+		{ method: 'GET', url: 'https://www.narrareach.com/api/v1/topics', json: true, headers: clientHeaders },
+	], 'List Topic Suggestions must send only the filters that are set');
+	assert(output[0][0].json.emptyReason === 'refreshing', 'an empty result keeps its reason for the next node');
+}
+
+async function testListSavedPosts() {
+	const requests: IHttpRequestOptions[] = [];
+	const request = (options: IHttpRequestOptions) => {
+		requests.push(options);
+		return {
+			success: true,
+			posts: [{ id: 'substack-saved:p-1', source: 'substack_saved', platform: 'SUBSTACK' }],
+			page: { nextCursor: 'c2F2ZWQ6MjU', hasMore: true },
+			sources: { substack: { status: 'needs_reconnect', message: 'Reconnect Substack in Narrareach.' }, narrareach: { itemCount: 0, hasMore: false } },
+		};
+	};
+	const output = await new Narrareach().execute.call(executionContext({
+		operation: 'listSavedPosts',
+		savedPostOptions: { limit: 10, cursor: ' c2F2ZWQ6MjU ', kind: 'notes', platform: 'SUBSTACK', tag: ' ' },
+	}, request) as never);
+	await new Narrareach().execute.call(executionContext({
+		operation: 'listSavedPosts',
+		savedPostOptions: { kind: 'all' },
+	}, request) as never);
+	assertEqual(requests, [
+		{ method: 'GET', url: 'https://www.narrareach.com/api/v1/saved-posts?limit=10&cursor=c2F2ZWQ6MjU&kind=notes&platform=SUBSTACK', json: true, headers: clientHeaders },
+		{ method: 'GET', url: 'https://www.narrareach.com/api/v1/saved-posts', json: true, headers: clientHeaders },
+	], 'List Saved Posts must send only the filters that are set');
+	const result = output[0][0].json as { page: { nextCursor: string }; sources: { substack: { status: string } } };
+	assert(result.page.nextCursor === 'c2F2ZWQ6MjU', 'the next cursor must reach the next node');
+	assert(result.sources.substack.status === 'needs_reconnect', 'the Substack source status must reach the next node');
+}
+
 async function testSubstackVerificationHandoff() {
 	const context = executionContext({ operation: 'scheduleArticle', articleSource: 'draft', draftId: 'saved-draft', articlePlatforms: ['SUBSTACK'] }, () => {
 		throw { response: { status: 409, data: { error: { code: 'SUBSTACK_REAUTHENTICATION_REQUIRED',
@@ -877,6 +1139,35 @@ async function testSubstackVerificationHandoff() {
 	assert(output[0][0].json.deliveryConfirmed === false, 'code needed must not mean scheduled');
 	assert((output[0][0].json.verification as {connectionId: string}).connectionId === 'connection-1', 'the next node needs the exact challenged connection');
 	assert((output[0][0].json.verification as {draftId: string}).draftId === 'saved-draft', 'keep the saved draft for the retry');
+}
+
+async function testRescheduleWaitingForCode() {
+	const message = 'To comply with Substack\'s Terms of Use, your changes need a code before they go live. The article keeps its current time until the code is entered.';
+	const context = executionContext({ operation: 'reschedule', mutableResource: 'article', id: 'post-1', scheduledFor: '2026-11-02T15:00:00Z', timezone: 'UTC' }, (options) => {
+		assert(options.method === 'PATCH' && String(options.url).endsWith('/api/v1/article-schedules/post-1'), 'reschedule uses the article schedule route');
+		throw { response: { status: 409, data: { error: { code: 'SUBSTACK_REAUTHENTICATION_REQUIRED', message,
+			details: { scheduleChangePending: true, notice: 'To comply with Substack\'s Terms of Use, your changes need a code before they go live.',
+				scheduledPostId: 'post-1', keptScheduledFor: '2026-11-01T15:00:00.000Z', requestedScheduledFor: '2026-11-02T15:00:00.000Z',
+				verification: { connectionId: 'connection-1', scheduledPostId: 'post-1', action: 'status' } } } } } };
+	});
+	const output = await new Narrareach().execute.call(context as never);
+	const json = output[0][0].json as Record<string, unknown>;
+	assert(json.status === 'verification_required' && json.deliveryConfirmed === false, 'a waiting change is not a saved time');
+	assert(json.message === message, 'the server message leads with the approved notice');
+	assert(json.scheduleChangePending === true, 'the workflow can tell the change is recorded');
+	assert(json.keptScheduledFor === '2026-11-01T15:00:00.000Z' && json.requestedScheduledFor === '2026-11-02T15:00:00.000Z', 'both times are returned');
+	const verification = json.verification as Record<string, unknown>;
+	assert(verification.connectionId === 'connection-1', 'the challenged connection');
+	assert(verification.scheduledPostId === 'post-1', 'Confirm Substack Connection resumes this article');
+
+	// Other code refusals keep the existing message and fields.
+	const generic = executionContext({ operation: 'reschedule', mutableResource: 'article', id: 'post-2', scheduledFor: '2026-11-02T15:00:00Z', timezone: 'UTC' }, () => {
+		throw { response: { status: 409, data: { error: { code: 'SUBSTACK_REAUTHENTICATION_REQUIRED', message: 'Substack needs you to confirm it’s you.',
+			details: { verification: { connectionId: 'connection-1' } } } } } };
+	});
+	const genericJson = (await new Narrareach().execute.call(generic as never))[0][0].json as Record<string, unknown>;
+	assert(genericJson.scheduleChangePending === undefined, 'no pending change without the server saying so');
+	assert(String(genericJson.message).startsWith('Substack needs a verification code'), 'the generic message is unchanged');
 }
 
 async function testVerificationErrorsDoNotExposeCodes() {
@@ -914,9 +1205,13 @@ async function testSubstackVerification() {
 }
 
 async function run() {
+	await testSubscriberOnlyArticleExecution();
+	await testPaidArticleWithoutEmail();
+	await testAcceptedArticleVerification();
 	await testSubstackVerification();
 	await testVerificationErrorsDoNotExposeCodes();
 	await testSubstackVerificationHandoff();
+	await testRescheduleWaitingForCode();
 	await testSuccessfulArticleStatusVerificationHandoff();
 	await testVerificationConnectionFallback();
 	testSubstackAudienceMapping();
@@ -939,6 +1234,11 @@ async function run() {
 	await testUpdateReaderActivity();
 	await testReplyToReaderActivity();
 	await testGetStatsOutcomes();
+	await testTranscripts();
+	await testListTopicSuggestions();
+	await testListSavedPosts();
+	await testConversations();
+	await testConversationReplies();
 }
 
 run().catch((error: unknown) => {

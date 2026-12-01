@@ -23,6 +23,7 @@ import {
 	buildNarrareachRequest,
 	buildPlatformSchedules,
 	buildPlatformVersions,
+	buildThreadPosts,
 	commaSeparatedValues,
 	parseOptionalJson,
 	resolveRelativeArticleMediaUrls,
@@ -145,12 +146,14 @@ export function articleOptionsToBody(
 	const hasLinkedIn = platforms.includes('LINKEDIN');
 	const hasMedium = platforms.includes('MEDIUM');
 	const hasSubstack = platforms.includes('SUBSTACK');
+	const hasOriginalArticle = hasMedium || platforms.includes('GHOST');
 	const linkedinPublicationType = trimmedString(options.linkedinPublicationType);
 	return withoutUndefined({
 		addSearchMetadata: booleanOption(options.addSearchMetadata),
 		substackConnectionId: hasSubstack ? trimmedString(options.substackConnectionId) : undefined,
 		mediumPublicationId: hasMedium ? trimmedString(options.mediumPublicationId) : undefined,
 		mediumNotifyFollowers: hasMedium ? booleanOption(options.mediumNotifyFollowers) : undefined,
+		originalArticle: hasOriginalArticle ? trimmedString(options.originalArticle) : undefined,
 		linkedinPublicationType:
 			hasLinkedIn && (linkedinPublicationType === 'article' || linkedinPublicationType === 'newsletter')
 				? linkedinPublicationType
@@ -201,6 +204,14 @@ const articleProperties: INodeProperties[] = [
 		required: true,
 		default: '',
 		description: 'ID of the Narrareach article draft to schedule, for example draftId from an earlier response',
+		displayOptions: { show: { operation: ['scheduleArticle'], articleSource: ['draft'] } },
+	},
+	{
+		displayName: 'Subtitle',
+		name: 'draftSubtitle',
+		type: 'string',
+		default: '',
+		description: 'Replaces the saved draft\'s subtitle. Leave blank to keep it.',
 		displayOptions: { show: { operation: ['scheduleArticle'], articleSource: ['draft'] } },
 	},
 	{
@@ -291,11 +302,12 @@ const articleProperties: INodeProperties[] = [
 		options: [
 			{ name: 'Use Narrareach Default (Free)', value: 'default' },
 			{ name: 'Free for Everyone', value: 'free' },
+			{ name: 'Free and Paid Subscribers (Freewall)', value: 'subscribers' },
 			{ name: 'Paid Subscribers Only', value: 'paid' },
 		],
 		default: 'default',
 		description:
-			'Controls the Substack paywall when Substack is selected. This can be an expression mapped from a Notion select field.',
+			'Controls access for new Substack articles. Freewall allows free and paid subscribers; saved drafts keep their saved access. This can be an expression mapped from a Notion select field.',
 		displayOptions: showFor(['scheduleArticle']),
 	},
 	{
@@ -305,7 +317,7 @@ const articleProperties: INodeProperties[] = [
 		default: '',
 		placeholder: '{{NARRAREACH_PAYWALL}}',
 		description:
-			'Optional exact text in Content HTML where the free preview ends. It must appear exactly once. Narrareach removes the marker, inserts Substack\'s native paywall, and marks the article as paid.',
+			'Optional exact text in Content HTML where the free preview ends. It must appear exactly once. Narrareach removes the marker, inserts Substack\'s native paywall, and uses the selected access. Choose Freewall for free and paid subscribers; otherwise the divider enables paid access.',
 		displayOptions: {
 			show: { operation: ['scheduleArticle'], articleSource: ['new'], articlePlatforms: ['SUBSTACK'] },
 		},
@@ -428,6 +440,14 @@ const articleProperties: INodeProperties[] = [
 				typeOptions: { loadOptionsMethod: 'getMediumPublications' },
 				default: '',
 				description: 'Medium only. Submit the story to this publication instead of the personal profile. With writer-only access the story waits for editor review instead of going live at the scheduled time. Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+			},
+			{
+				displayName: 'Original Article',
+				name: 'originalArticle',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. https://example.com/my-article',
+				description: 'Medium and Ghost only. The page copies name as the original for search engines: a full HTTPS address, "auto" for the Substack article, or "none". Leave empty to keep the saved choice.',
 			},
 			{
 				displayName: 'Substack Connection ID',
@@ -592,6 +612,30 @@ const noteProperties: INodeProperties[] = [
 				description: 'Optional reply posted under the Note on platforms that support it. The response lists accepted and omitted platforms.',
 			},
 			{
+				displayName: 'Thread Posts',
+				name: 'threadPosts',
+				type: 'fixedCollection',
+				typeOptions: { multipleValues: true, sortable: true },
+				placeholder: 'Add Post',
+				default: {},
+				description: 'Posts 2 to n of a thread, in order; Note Content is post 1. X, Threads and Bluesky post the whole thread, each post replying to the one before; other platforms post Note Content only. Up to 25 posts in all, each within the platform\'s per-post limit (X 280, or 25,000 with X Premium; Threads 500; Bluesky 300). When set, First Reply is not sent.',
+				options: [
+					{
+						displayName: 'Post',
+						name: 'post',
+						values: [
+							{
+								displayName: 'Text',
+								name: 'text',
+								type: 'string',
+								typeOptions: { rows: 3 },
+								default: '',
+							},
+						],
+					},
+				],
+			},
+			{
 				displayName: 'Platform Versions',
 				name: 'platformVersions',
 				type: 'fixedCollection',
@@ -630,6 +674,121 @@ const readerActivityOperations: NarrareachOperation[] = [
 	'listReaderActivities',
 	'updateReaderActivity',
 	'replyToReaderActivity',
+];
+
+export const conversationPlatformOptions = [
+	{ name: 'All Platforms', value: 'all' },
+	{ name: 'Bluesky', value: 'bluesky' },
+	{ name: 'Facebook', value: 'facebook' },
+	{ name: 'Instagram', value: 'instagram' },
+	{ name: 'Substack', value: 'substack' },
+	{ name: 'TikTok', value: 'tiktok' },
+];
+
+const conversationProperties: INodeProperties[] = [
+	{
+		displayName: 'State',
+		name: 'conversationState',
+		type: 'options',
+		options: [
+			{ name: 'Inbox', value: 'inbox', description: 'The reader wrote last, within the past 7 days' },
+			{ name: 'History', value: 'history' },
+			{ name: 'All', value: 'all' },
+		],
+		default: 'inbox',
+		displayOptions: showFor(['listConversations']),
+	},
+	{
+		displayName: 'Platform',
+		name: 'conversationPlatform',
+		type: 'options',
+		options: conversationPlatformOptions,
+		default: 'all',
+		displayOptions: showFor(['listConversations']),
+	},
+	{
+		displayName: 'Type',
+		name: 'conversationKind',
+		type: 'options',
+		options: [
+			{ name: 'All', value: 'all', description: 'Direct messages and group chats' },
+			{ name: 'Direct Messages', value: 'direct', description: 'The writer and one other person' },
+			{ name: 'Group Chats', value: 'group', description: 'Chats with two or more other people (Substack)' },
+		],
+		default: 'all',
+		displayOptions: showFor(['listConversations']),
+	},
+	{
+		displayName: 'Conversation ID',
+		name: 'conversationId',
+		type: 'string',
+		required: true,
+		default: '',
+		description: 'ID of the conversation, as returned in conversations by List Conversations',
+		displayOptions: showFor(['getConversation', 'draftConversationReply']),
+	},
+	{
+		displayName: 'Reply Text',
+		name: 'conversationReplyText',
+		type: 'string',
+		typeOptions: { rows: 4 },
+		default: '',
+		description: 'The reply, up to 1,000 characters. Leave empty to get a suggestion in your voice from the recent messages. Nothing is sent.',
+		displayOptions: showFor(['draftConversationReply']),
+	},
+	{
+		displayName: 'Reply Draft ID',
+		name: 'conversationReplyDraftId',
+		type: 'string',
+		required: true,
+		default: '',
+		description: 'The ID of the draft returned by Draft Conversation Reply',
+		displayOptions: showFor(['updateConversationReply', 'sendConversationReply']),
+	},
+	{
+		displayName: 'Reply Text',
+		name: 'conversationReplyNewText',
+		type: 'string',
+		typeOptions: { rows: 4 },
+		required: true,
+		default: '',
+		description: 'The new reply text, up to 1,000 characters',
+		displayOptions: showFor(['updateConversationReply']),
+	},
+	{
+		displayName: 'Expected Updated At',
+		name: 'conversationReplyUpdatedAt',
+		type: 'string',
+		required: true,
+		default: '',
+		description: 'The draft.updatedAt from the last response. The request is refused if the draft changed since.',
+		displayOptions: showFor(['updateConversationReply', 'sendConversationReply']),
+	},
+	{
+		displayName: 'Additional Fields',
+		name: 'conversationOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: showFor(['listConversations', 'getConversation']),
+		options: [
+			{
+				displayName: 'Cursor',
+				name: 'cursor',
+				type: 'string',
+				default: '',
+				description: 'The nextCursor value from the previous response\'s page, to read the next page',
+			},
+			{
+				displayName: 'Limit',
+				name: 'limit',
+				type: 'number',
+				typeOptions: { minValue: 1, maxValue: 100 },
+				default: 50,
+				description: 'Max number of results to return',
+			},
+		],
+	},
 ];
 
 const readerActivityProperties: INodeProperties[] = [
@@ -672,7 +831,7 @@ const readerActivityProperties: INodeProperties[] = [
 		typeOptions: { rows: 4 },
 		required: true,
 		default: '',
-		description: 'Reply published under the Substack comment (up to 5,000 characters). The activity then moves to History.',
+		description: 'Reply published under the reader comment, on Substack, LinkedIn, Threads, Bluesky, Instagram, TikTok or Facebook (up to 5,000 characters). The activity then moves to History.',
 		displayOptions: showFor(['replyToReaderActivity']),
 	},
 	{
@@ -717,6 +876,23 @@ const readerActivityProperties: INodeProperties[] = [
 				typeOptions: { minValue: 1, maxValue: 50 },
 				default: 50,
 				description: 'Max number of results to return',
+			},
+			{
+				displayName: 'Platform',
+				name: 'platform',
+				type: 'options',
+				options: [
+					{ name: 'All Platforms', value: 'all' },
+					{ name: 'Bluesky', value: 'bluesky' },
+					{ name: 'Facebook', value: 'facebook' },
+					{ name: 'Instagram', value: 'instagram' },
+					{ name: 'LinkedIn', value: 'linkedin' },
+					{ name: 'Substack', value: 'substack' },
+					{ name: 'Threads', value: 'threads' },
+					{ name: 'TikTok', value: 'tiktok' },
+				],
+				default: 'substack',
+				description: 'Substack lists Substack activity only. All Platforms adds reader comments on LinkedIn, Threads, Facebook, Bluesky, Instagram and TikTok posts Narrareach published in the last 30 days. Relevance sort works with Substack only.',
 			},
 			{
 				displayName: 'Sort',
@@ -820,6 +996,226 @@ const statsProperties: INodeProperties[] = [
 	},
 ];
 
+const inspirationPlatformOptions = [
+	{ name: 'Bluesky', value: 'BLUESKY' },
+	{ name: 'Facebook', value: 'FACEBOOK' },
+	{ name: 'Instagram', value: 'INSTAGRAM' },
+	{ name: 'LinkedIn', value: 'LINKEDIN' },
+	{ name: 'Medium', value: 'MEDIUM' },
+	{ name: 'Pinterest', value: 'PINTEREST' },
+	{ name: 'Substack', value: 'SUBSTACK' },
+	{ name: 'Threads', value: 'THREADS' },
+	{ name: 'TikTok', value: 'TIKTOK' },
+	{ name: 'Web', value: 'WEB' },
+	{ name: 'X', value: 'X' },
+];
+
+const savedPostKindOptions = [
+	{ name: 'All', value: 'all' },
+	{ name: 'Notes Only', value: 'notes', description: 'Saved Substack Notes' },
+	{ name: 'Other Posts', value: 'other', description: 'Everything except saved Substack Notes' },
+];
+
+const savedPostProperties: INodeProperties[] = [
+	{
+		displayName: 'Additional Fields',
+		name: 'savedPostOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: showFor(['listSavedPosts']),
+		options: [
+			{
+				displayName: 'Cursor',
+				name: 'cursor',
+				type: 'string',
+				default: '',
+				description: 'The page.nextCursor from an earlier result, to read the next page',
+			},
+			{
+				displayName: 'Kind',
+				name: 'kind',
+				type: 'options',
+				options: savedPostKindOptions,
+				default: 'all',
+			},
+			{
+				displayName: 'Limit',
+				name: 'limit',
+				type: 'number',
+				typeOptions: { minValue: 1, maxValue: 100 },
+				default: 50,
+				description: 'Max number of results to return',
+			},
+			{
+				displayName: 'Platform',
+				name: 'platform',
+				type: 'options',
+				options: inspirationPlatformOptions,
+				default: 'SUBSTACK',
+				description: 'Only saved posts from this platform. Substack, Medium, X and Bluesky saves are read from that platform when it is the one picked.',
+			},
+			{
+				displayName: 'Tag',
+				name: 'tag',
+				type: 'string',
+				default: '',
+				description: 'Only posts saved in Narrareach with this tag. Saves read from a platform have no tags, so they are left out.',
+			},
+		],
+	},
+];
+
+const topicProperties: INodeProperties[] = [
+	{
+		displayName: 'Additional Fields',
+		name: 'topicOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: showFor(['listTopicSuggestions']),
+		options: [
+			{
+				displayName: 'Number of Suggestions',
+				name: 'suggestionCount',
+				type: 'number',
+				typeOptions: { minValue: 1, maxValue: 20 },
+				default: 10,
+				description: 'How many suggestions to return, from 1 to 20',
+			},
+			{
+				displayName: 'Pillar ID',
+				name: 'pillarId',
+				type: 'string',
+				default: '',
+				description: 'A pillar ID from the pillars in an earlier result. Leave empty for every pillar.',
+			},
+		],
+	},
+];
+
+const articleBriefProperties: INodeProperties[] = [
+	{
+		displayName: 'Build From',
+		name: 'briefSource',
+		type: 'options',
+		options: [
+			{ name: 'Timely Topics', value: 'topics', description: 'What is timely in the writer\'s pillars: news, Reddit, X, Substack' },
+			{ name: 'Writer Profile', value: 'profile', description: 'Their pillars, niche and past articles' },
+			{ name: 'My Own Topic', value: 'own', description: 'A subject you give' },
+		],
+		default: 'topics',
+		displayOptions: showFor(['generateArticleBriefs']),
+	},
+	{
+		displayName: 'Topic',
+		name: 'briefTopic',
+		type: 'string',
+		required: true,
+		default: '',
+		description: 'The subject to plan articles on, up to 200 characters',
+		displayOptions: { show: { operation: ['generateArticleBriefs'], briefSource: ['own'] } },
+	},
+	{
+		displayName: 'Additional Fields',
+		name: 'briefOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: showFor(['generateArticleBriefs']),
+		options: [
+			{
+				displayName: 'Number of Briefs',
+				name: 'briefCount',
+				type: 'options',
+				options: [{ name: '3', value: 3 }, { name: '5', value: 5 }],
+				default: 3,
+			},
+			{
+				displayName: 'Pillar ID',
+				name: 'pillarId',
+				type: 'string',
+				default: '',
+				description: 'A pillar ID from List Topic Suggestions, to plan for one pillar',
+			},
+		],
+	},
+	{
+		displayName: 'Brief ID',
+		name: 'briefId',
+		type: 'string',
+		required: true,
+		default: '',
+		description: 'A brief ID from Generate Article Briefs or List Article Briefs',
+		displayOptions: showFor(['getArticleBrief', 'queueArticleDraft']),
+	},
+];
+
+const transcriptMaxChars: INodeProperties = {
+	displayName: 'Max Characters',
+	name: 'maxChars',
+	type: 'number',
+	typeOptions: { minValue: 500, maxValue: 400000 },
+	default: 60000,
+	description: 'Characters of transcript text to return. Truncated is true when there is more.',
+};
+
+const transcriptProperties: INodeProperties[] = [
+	{
+		displayName: 'Source URL',
+		name: 'transcriptUrl',
+		type: 'string',
+		required: true,
+		default: '',
+		placeholder: 'https://www.youtube.com/watch?v=…',
+		description: 'A YouTube video, podcast feed or episode, Apple Podcasts link, or direct link to an audio file. Spotify links cannot be transcribed.',
+		displayOptions: showFor(['getTranscript']),
+	},
+	{
+		displayName: 'Additional Fields',
+		name: 'transcriptOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: showFor(['getTranscript']),
+		options: [
+			{
+				displayName: 'Episode',
+				name: 'episode',
+				type: 'string',
+				default: '',
+				description: 'For a podcast feed or show: the episode title or guid. Defaults to the latest episode.',
+			},
+			{
+				displayName: 'File Uploaded to Narrareach',
+				name: 'isUpload',
+				type: 'boolean',
+				default: false,
+				description: 'Whether Source URL is a file uploaded to Narrareach. Only the uploader can read its transcript.',
+			},
+			transcriptMaxChars,
+		],
+	},
+	{
+		displayName: 'Transcript ID',
+		name: 'transcriptId',
+		type: 'string',
+		required: true,
+		default: '',
+		description: 'The transcriptId returned by Get Transcript while status is processing',
+		displayOptions: showFor(['getTranscriptStatus']),
+	},
+	{
+		displayName: 'Additional Fields',
+		name: 'transcriptStatusOptions',
+		type: 'collection',
+		placeholder: 'Add Field',
+		default: {},
+		displayOptions: showFor(['getTranscriptStatus']),
+		options: [transcriptMaxChars],
+	},
+];
+
 /** Joins a multiOptions value for a comma-separated query parameter. */
 function commaJoined(value: unknown): string | undefined {
 	if (!Array.isArray(value)) return undefined;
@@ -842,7 +1238,7 @@ export class Narrareach implements INodeType {
 		group: ['output'],
 		version: 1,
 		subtitle: '={{$parameter["operation"]}}',
-		description: 'Schedule and manage articles and Notes, triage reader activity, and read Stats in Narrareach',
+		description: 'Schedule and manage articles and Notes, triage reader activity, read direct messages, read Stats, list saved posts, get transcripts, list topic suggestions, and plan article briefs and drafts in Narrareach',
 		defaults: { name: 'Narrareach' },
 		usableAsTool: true,
 		inputs: [NodeConnectionTypes.Main],
@@ -857,13 +1253,26 @@ export class Narrareach implements INodeType {
 				options: [
 					{ name: 'Cancel Schedule', value: 'cancel', action: 'Cancel a schedule' },
 					{ name: 'Confirm Substack Connection', value: 'verifySubstack', action: 'Confirm your substack connection' },
+					{ name: 'Draft Conversation Reply', value: 'draftConversationReply', action: 'Draft a direct message reply' },
+					{ name: 'Generate Article Briefs', value: 'generateArticleBriefs', action: 'Generate article briefs' },
+					{ name: 'Get Article Brief', value: 'getArticleBrief', action: 'Get an article brief and its draft status' },
+					{ name: 'Get Conversation', value: 'getConversation', action: 'Get a direct message conversation' },
 					{ name: 'Get Stats Outcomes', value: 'getStatsOutcomes', action: 'Get stats outcomes' },
 					{ name: 'Get Status', value: 'getStatus', action: 'Get schedule status' },
+					{ name: 'Get Transcript', value: 'getTranscript', action: 'Get a transcript' },
+					{ name: 'Get Transcript Status', value: 'getTranscriptStatus', action: 'Get transcript status' },
+					{ name: 'List Article Briefs', value: 'listArticleBriefs', action: 'List article briefs' },
+					{ name: 'List Conversations', value: 'listConversations', action: 'List direct message conversations' },
 					{ name: 'List Reader Activities', value: 'listReaderActivities', action: 'List reader activities' },
+					{ name: 'List Saved Posts', value: 'listSavedPosts', action: 'List saved posts' },
+					{ name: 'List Topic Suggestions', value: 'listTopicSuggestions', action: 'List topic suggestions' },
+					{ name: 'Queue Article Draft', value: 'queueArticleDraft', action: 'Queue a full draft from a brief' },
 					{ name: 'Reply to Reader Activity', value: 'replyToReaderActivity', action: 'Reply to a reader activity' },
 					{ name: 'Reschedule', value: 'reschedule', action: 'Reschedule content' },
 					{ name: 'Schedule Article', value: 'scheduleArticle', action: 'Schedule an article' },
 					{ name: 'Schedule Note', value: 'scheduleNote', action: 'Schedule a note' },
+					{ name: 'Send Conversation Reply', value: 'sendConversationReply', action: 'Send an approved direct message reply' },
+					{ name: 'Update Conversation Reply', value: 'updateConversationReply', action: 'Edit a direct message reply draft' },
 					{ name: 'Update Reader Activity', value: 'updateReaderActivity', action: 'Update a reader activity' },
 				],
 				default: 'scheduleArticle',
@@ -926,6 +1335,11 @@ export class Narrareach implements INodeType {
 				description: 'Use the connectionId returned when Substack asks for a code',
 			},
 			{
+				displayName: 'Article Schedule', name: 'verificationScheduledPostId', type: 'string', default: '',
+				displayOptions: showFor(['verifySubstack']),
+				description: 'Use the scheduledPostId from the verification response to resume that same article',
+			},
+			{
 				displayName: 'Code Request', name: 'verificationId', type: 'string', default: '', required: true,
 				displayOptions: { show: { operation: ['verifySubstack'], verificationAction: ['complete', 'cancel'] } },
 				description: 'Use the code request returned by Request a Code or Check Code Request',
@@ -938,7 +1352,12 @@ export class Narrareach implements INodeType {
 			...articleProperties,
 			...noteProperties,
 			...readerActivityProperties,
+			...conversationProperties,
 			...statsProperties,
+			...transcriptProperties,
+			...topicProperties,
+			...savedPostProperties,
+			...articleBriefProperties,
 			{
 				displayName: 'Scheduled For',
 				name: 'scheduledFor',
@@ -993,8 +1412,10 @@ export class Narrareach implements INodeType {
 
 				if (operation === 'verifySubstack') {
 					const action = this.getNodeParameter('verificationAction', itemIndex, 'status') as string;
+					const scheduledPostId = String(this.getNodeParameter('verificationScheduledPostId', itemIndex, '')).trim();
 					body = {
 						action,
+						...(scheduledPostId ? { scheduledPostId } : {}),
 						connectionId: this.getNodeParameter('verificationConnectionId', itemIndex) as string,
 						...(['complete', 'cancel'].includes(action) ? { id: this.getNodeParameter('verificationId', itemIndex) as string } : {}),
 						...(action === 'complete' ? { code: this.getNodeParameter('verificationCode', itemIndex) as string } : {}),
@@ -1017,7 +1438,9 @@ export class Narrareach implements INodeType {
 							? undefined
 							: trimmedString(this.getNodeParameter('draftId', itemIndex)),
 						title: isNewArticle ? newArticle('title') : undefined,
-						subtitle: newArticle('subtitle', '') || undefined,
+						subtitle: isNewArticle
+							? newArticle('subtitle', '') || undefined
+							: trimmedString(this.getNodeParameter('draftSubtitle', itemIndex, '')),
 						contentHtml: isNewArticle
 							? resolveRelativeArticleMediaUrls(contentHtml, newArticle('sourceUrl', ''))
 							: undefined,
@@ -1043,6 +1466,9 @@ export class Narrareach implements INodeType {
 						isPaidContent: substackAudienceToPaidContent(
 							this.getNodeParameter('substackAudience', itemIndex, 'default') as string,
 						),
+						freewall: isNewArticle && articlePlatforms.includes('SUBSTACK')
+							&& this.getNodeParameter('substackAudience', itemIndex, 'default') === 'subscribers'
+							? true : undefined,
 						// paywallMarker is accepted only when a new draft is created.
 						paywallMarker: articlePlatforms.includes('SUBSTACK')
 							? newArticle('paywallMarker', '') || undefined
@@ -1081,6 +1507,7 @@ export class Narrareach implements INodeType {
 						threadsTopicTag:
 							(this.getNodeParameter('threadsTopicTag', itemIndex, '') as string) || undefined,
 						firstReply: trimmedString(noteOptions.firstReply),
+						threadPosts: buildThreadPosts(noteOptions.threadPosts),
 						platformVersions: buildPlatformVersions(noteOptions.platformVersions, notePlatforms),
 						idempotencyKey: this.getNodeParameter('idempotencyKey', itemIndex) as string,
 					});
@@ -1093,6 +1520,7 @@ export class Narrareach implements INodeType {
 						cursor: trimmedString(listOptions.cursor),
 						limit: positiveInteger(listOptions.limit),
 						substackConnectionId: trimmedString(this.getNodeParameter('activityConnectionId', itemIndex, '')),
+						platform: trimmedString(listOptions.platform),
 					};
 				} else if (operation === 'updateReaderActivity' || operation === 'replyToReaderActivity') {
 					id = trimmedString(this.getNodeParameter('activityId', itemIndex));
@@ -1112,6 +1540,31 @@ export class Narrareach implements INodeType {
 							text: this.getNodeParameter('replyText', itemIndex) as string,
 							idempotencyKey: replyKey,
 						});
+				} else if (operation === 'listConversations' || operation === 'getConversation') {
+					const conversationOptions = this.getNodeParameter('conversationOptions', itemIndex, {}) as Record<string, unknown>;
+					const limit = positiveInteger(conversationOptions.limit);
+					query = {
+						cursor: trimmedString(conversationOptions.cursor),
+						limit: limit === undefined ? undefined : Math.min(limit, operation === 'listConversations' ? 50 : 100),
+					};
+					if (operation === 'listConversations') {
+						query.state = this.getNodeParameter('conversationState', itemIndex, 'inbox') as string;
+						query.platform = this.getNodeParameter('conversationPlatform', itemIndex, 'all') as string;
+						query.kind = this.getNodeParameter('conversationKind', itemIndex, 'all') as string;
+					} else {
+						id = trimmedString(this.getNodeParameter('conversationId', itemIndex));
+					}
+				} else if (operation === 'draftConversationReply') {
+					id = trimmedString(this.getNodeParameter('conversationId', itemIndex));
+					body = withoutUndefined({ text: trimmedString(this.getNodeParameter('conversationReplyText', itemIndex, '')) });
+				} else if (operation === 'updateConversationReply' || operation === 'sendConversationReply') {
+					id = trimmedString(this.getNodeParameter('conversationReplyDraftId', itemIndex));
+					body = withoutUndefined({
+						text: operation === 'updateConversationReply'
+							? this.getNodeParameter('conversationReplyNewText', itemIndex) as string
+							: undefined,
+						expectedUpdatedAt: trimmedString(this.getNodeParameter('conversationReplyUpdatedAt', itemIndex)),
+					});
 				} else if (operation === 'getStatsOutcomes') {
 					const period = this.getNodeParameter('statsPeriod', itemIndex, '30d') as string;
 					const statsOptions = this.getNodeParameter('statsOptions', itemIndex, {}) as Record<string, unknown>;
@@ -1127,6 +1580,47 @@ export class Narrareach implements INodeType {
 						contentTypes: commaJoined(statsOptions.contentTypes),
 						publicationId: trimmedString(statsOptions.publicationId),
 					};
+				} else if (operation === 'listTopicSuggestions') {
+					const topicOptions = this.getNodeParameter('topicOptions', itemIndex, {}) as Record<string, unknown>;
+					query = {
+						pillar: trimmedString(topicOptions.pillarId),
+						limit: positiveInteger(topicOptions.suggestionCount),
+					};
+				} else if (operation === 'listSavedPosts') {
+					const savedPostOptions = this.getNodeParameter('savedPostOptions', itemIndex, {}) as Record<string, unknown>;
+					const kind = trimmedString(savedPostOptions.kind);
+					query = {
+						limit: positiveInteger(savedPostOptions.limit),
+						cursor: trimmedString(savedPostOptions.cursor),
+						kind: kind && kind !== 'all' ? kind : undefined,
+						platform: trimmedString(savedPostOptions.platform),
+						tag: trimmedString(savedPostOptions.tag),
+					};
+				} else if (operation === 'getTranscript') {
+					const transcriptOptions = this.getNodeParameter('transcriptOptions', itemIndex, {}) as Record<string, unknown>;
+					const source = trimmedString(this.getNodeParameter('transcriptUrl', itemIndex));
+					body = withoutUndefined({
+						[transcriptOptions.isUpload === true ? 'uploadUrl' : 'url']: source,
+						episode: trimmedString(transcriptOptions.episode),
+						maxChars: positiveInteger(transcriptOptions.maxChars),
+					});
+				} else if (operation === 'generateArticleBriefs') {
+					const source = this.getNodeParameter('briefSource', itemIndex, 'topics') as string;
+					const briefOptions = this.getNodeParameter('briefOptions', itemIndex, {}) as Record<string, unknown>;
+					body = withoutUndefined({
+						source,
+						count: positiveInteger(briefOptions.briefCount),
+						pillarId: trimmedString(briefOptions.pillarId),
+						topic: source === 'own' ? trimmedString(this.getNodeParameter('briefTopic', itemIndex)) : undefined,
+					});
+				} else if (operation === 'listArticleBriefs') {
+					// Nothing to send: the token's own briefs.
+				} else if (operation === 'getArticleBrief' || operation === 'queueArticleDraft') {
+					id = trimmedString(this.getNodeParameter('briefId', itemIndex));
+				} else if (operation === 'getTranscriptStatus') {
+					const statusOptions = this.getNodeParameter('transcriptStatusOptions', itemIndex, {}) as Record<string, unknown>;
+					id = trimmedString(this.getNodeParameter('transcriptId', itemIndex));
+					query = { maxChars: positiveInteger(statusOptions.maxChars) };
 				} else {
 					resource = (operation === 'getStatus'
 						? this.getNodeParameter('resource', itemIndex)
@@ -1160,7 +1654,9 @@ export class Narrareach implements INodeType {
 					options,
 				);
 
-				const schedule = isRecord(response) && isRecord(response.schedule) ? response.schedule : null;
+				const schedule = isRecord(response) && isRecord(response.schedule) ? response.schedule
+					: isRecord(response) && Array.isArray(response.scheduled) ? response.scheduled.find((post: unknown) =>
+						isRecord(post) && isRecord(post.substackDelivery) && post.substackDelivery.requiresVerification === true) : null;
 				const delivery = schedule && isRecord(schedule.substackDelivery) ? schedule.substackDelivery : null;
 				if (delivery?.requiresVerification === true) {
 					const draft = isRecord(schedule?.draft) ? schedule.draft : {};
@@ -1170,8 +1666,9 @@ export class Narrareach implements INodeType {
 						message: 'Substack needs a verification code to confirm it’s you. Request and enter the code here, then check this schedule again.',
 						verification: {
 							connectionId: verificationConnectionId(delivery),
-							draftId: boundedString(draft.id, 200) ?? null,
+							draftId: boundedString(draft.id, 200) ?? (isRecord(response) ? boundedString(response.draftId, 200) : null) ?? null,
 							scheduleId: boundedString(schedule?.id, 200) ?? null,
+							scheduledPostId: boundedString(schedule?.id, 200) ?? null,
 							action: 'status',
 						},
 					}, pairedItem: itemIndex });
@@ -1182,14 +1679,28 @@ export class Narrareach implements INodeType {
 				const failure = isRecord(error) && isRecord(error.response) && isRecord(error.response.data)
 					&& isRecord(error.response.data.error) ? error.response.data.error : null;
 				if (failure?.code === 'SUBSTACK_REAUTHENTICATION_REQUIRED') {
-					const details = isRecord(failure.details) && isRecord(failure.details.verification) ? failure.details.verification : {};
+					const failureDetails = isRecord(failure.details) ? failure.details : {};
+					const details = isRecord(failureDetails.verification) ? failureDetails.verification : {};
+					// A reschedule Substack refused for the code: the article keeps its
+					// current time and the code applies the new one. The server's message
+					// leads with the notice writers see in Narrareach.
+					const scheduleChangePending = failureDetails.scheduleChangePending === true;
+					const scheduledPostId = boundedString(details.scheduledPostId, 200) ?? boundedString(failureDetails.scheduledPostId, 200);
 					output.push({ json: {
 						status: 'verification_required', deliveryConfirmed: false,
-						message: 'Substack needs a verification code to confirm it’s you. Request and enter your code here. If you already have a schedule, check it afterward. Otherwise, retry the saved article with the same settings.',
+						message: (scheduleChangePending ? boundedString(failure.message, 500) : undefined)
+							?? 'Substack needs a verification code to confirm it’s you. Request and enter your code here. If you already have a schedule, check it afterward. Otherwise, retry the saved article with the same settings.',
+						...(scheduleChangePending ? {
+							scheduleChangePending: true,
+							notice: boundedString(failureDetails.notice, 300) ?? null,
+							keptScheduledFor: boundedString(failureDetails.keptScheduledFor, 40) ?? null,
+							requestedScheduledFor: boundedString(failureDetails.requestedScheduledFor, 40) ?? null,
+						} : {}),
 						verification: {
 							connectionId: boundedString(details.connectionId, 64) ?? null,
 							draftId: boundedString(details.draftId, 200) ?? null,
 							...(articleScheduleId ? { scheduleId: articleScheduleId } : {}),
+							...(scheduledPostId ? { scheduledPostId } : {}),
 							action: 'status',
 						},
 					}, pairedItem: itemIndex });
